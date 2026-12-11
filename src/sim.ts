@@ -16,6 +16,8 @@ export interface AgentDetails {
   /** Workspace the agent belongs to (id as the workspace list gives it), when known. */
   workspaceId: string | null
   workspaceName: string
+  /** The paired Orca server the agent runs on; null for this computer. */
+  host: string | null
   kind: string
   title: string
   task: string

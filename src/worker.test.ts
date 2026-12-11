@@ -385,3 +385,166 @@ test('open workspace never swallows a permission error', async () => {
   assert.equal(error.code, 'capability_denied')
   await worker.deactivate()
 })
+
+// --- workspaces with status, agents on paired servers ------------------------------------------------
+
+const ENV_ID = 'b884ec8f-ba0d-4c41-9aa7-df166b93a05e'
+const ENV_LIST = JSON.stringify({
+  ok: true,
+  result: {
+    environments: [
+      { id: ENV_ID, name: 'MacMini', endpoints: [{ endpoint: 'ws://100.94.239.29:6768', deviceToken: 'tok-secret' }], pairedDeviceId: 'dev-1' },
+      { id: 'not-a-uuid; rm -rf /', name: 'Evil' }
+    ]
+  }
+})
+
+/** A row shaped like `orca agent list --environment <id> --json`. */
+function remoteRow(id: string, state: string, ageMs: number, extra: Record<string, unknown> = {}) {
+  return {
+    orcaSessionId: id,
+    kind: 'terminal',
+    agent: 'claude',
+    state,
+    worktreeId: 'repo::/Users/someone/orca/workspaces/secret-path',
+    workspace: 'native-sign-in-web',
+    repo: 'secret-repo',
+    hostId: 'local',
+    paneKey: 'tab:leaf',
+    title: 'Fix the login',
+    lastAssistantMessage: 'PRIVATE last reply of the agent',
+    updatedAt: Date.now() - ageMs,
+    ...extra
+  }
+}
+
+function agentList(rows: unknown[], truncated = false): string {
+  return JSON.stringify({ ok: true, result: { agents: rows, truncated, hostScope: { hostIds: ['local'], omittedHostIds: [] } } })
+}
+
+test('paired servers keep only id and name, and ids must be UUIDs', () => {
+  assert.deepEqual(main.environmentsFrom(JSON.parse(ENV_LIST)), [{ id: ENV_ID, name: 'MacMini' }])
+  assert.deepEqual(main.environmentsFrom({ ok: true, result: {} }), [])
+})
+
+test('remote agents keep kind, state, title, workspace and time, and never the last message or paths', () => {
+  const env = { id: ENV_ID, name: 'MacMini' }
+  const out = main.remoteAgentsFrom(
+    JSON.parse(
+      agentList([
+        remoteRow('s1', 'done', 2 * HOUR),
+        remoteRow('s2', 'working', 0, { kind: 'chat', title: `  long ${'x'.repeat(300)}` }),
+        remoteRow('s3', 'done', 20 * HOUR), // finished long ago: left out
+        remoteRow('s4', 'thinking', 0) // a state Orca does not define: left out
+      ])
+    ),
+    env,
+    Date.now()
+  )
+  assert.deepEqual(
+    out.agents.map((a) => [a.state, a.host, a.kind, a.chat, a.workspaceName]),
+    [
+      ['working', 'MacMini', 'claude', true, 'native-sign-in-web'],
+      ['done', 'MacMini', 'claude', false, 'native-sign-in-web']
+    ]
+  )
+  assert.equal(out.agents[0].title.length, 120)
+  assert.ok(out.agents.every((a) => a.key.startsWith('r:b884ec8f:')))
+  const text = JSON.stringify(out)
+  for (const secret of ['PRIVATE', 'secret-path', 'secret-repo', 'tab:leaf', 's1', 's2']) assert.equal(text.includes(secret), false, secret)
+})
+
+test('remote agents: the worker asks each paired server once, caches, and reports it', async () => {
+  const host = mockHost({ capabilities: CAPS, results: { 'workspace.list': () => ({ workspaces: [row('w1', 'Jackie', null)], truncated: false }) } })
+  const worker = await mountWorker(main, { host })
+  const calls: string[][] = []
+  main.cli.run = async (args) => {
+    calls.push(args)
+    return args[0] === 'environment' ? ENV_LIST : agentList([remoteRow('s1', 'working', 0)])
+  }
+  const [a, b] = (await Promise.all([worker.request('pixel.remoteAgents'), worker.request('pixel.remoteAgents')])) as Array<{
+    hosts: Array<{ name: string; ok: boolean; agents: number }>
+    agents: Array<{ host: string; state: string }>
+  }>
+  assert.deepEqual(a.hosts.map((h) => [h.name, h.ok, h.agents]), [['MacMini', true, 1]])
+  assert.deepEqual(b.agents.map((x) => [x.host, x.state]), [['MacMini', 'working']])
+  await worker.request('pixel.remoteAgents') // within the cache time: no new process
+  assert.deepEqual(calls, [
+    ['environment', 'list', '--json'],
+    ['agent', 'list', '--environment', ENV_ID, '--json']
+  ])
+  await worker.deactivate()
+})
+
+test('remote agents: a server this Orca already lists is skipped', async () => {
+  const host = mockHost({
+    capabilities: CAPS,
+    results: { 'workspace.list': () => ({ workspaces: [{ ...row('w9', 'Remote', null), hostId: `runtime:${ENV_ID}` }], truncated: false }) }
+  })
+  const worker = await mountWorker(main, { host })
+  const calls: string[][] = []
+  main.cli.run = async (args) => {
+    calls.push(args)
+    return ENV_LIST
+  }
+  const out = (await worker.request('pixel.remoteAgents')) as { hosts: unknown[]; agents: unknown[] }
+  assert.deepEqual(out.hosts, [])
+  assert.deepEqual(calls, [['environment', 'list', '--json']])
+  await worker.deactivate()
+})
+
+test('remote agents: a server that does not answer is reported, backed off and logged by code only', async () => {
+  const host = mockHost({ capabilities: CAPS, results: { 'workspace.list': () => ({ workspaces: [], truncated: false }) } })
+  const worker = await mountWorker(main, { host })
+  let agentCalls = 0
+  main.cli.run = async (args) => {
+    if (args[0] === 'environment') return ENV_LIST
+    agentCalls++
+    throw Object.assign(new Error('Command failed'), {
+      code: 1,
+      detail: JSON.stringify({ ok: false, error: { code: 'environment_unreachable', message: 'ws://100.94.239.29:6768 timed out' } })
+    })
+  }
+  const out = (await worker.request('pixel.remoteAgents')) as { hosts: Array<{ ok: boolean; stale: boolean }>; agents: unknown[] }
+  assert.deepEqual(out.hosts.map((h) => [h.ok, h.stale]), [[false, false]])
+  assert.deepEqual(out.agents, [])
+  await worker.request('pixel.remoteAgents') // backing off: not asked again yet
+  assert.equal(agentCalls, 1)
+  assert.deepEqual(worker.logs, ['remote: MacMini environment_unreachable'])
+  await worker.deactivate()
+})
+
+test('list workspaces asks for status, has no small cap, and marks workspaces without terminals', async () => {
+  const rows = Array.from({ length: 46 }, (_, i) => ({
+    ...row(`w${i}`, `WS${i}`, null),
+    status: { state: i === 0 ? 'working' : 'inactive', unread: false, terminalCount: i < 2 ? 1 : 0, lastActivityAt: null }
+  }))
+  const host = mockHost({ capabilities: CAPS, results: { 'workspace.list': () => ({ workspaces: rows, truncated: false, statusTruncated: false }) } })
+  const worker = await mountWorker(main, { host })
+  const out = (await worker.request('pixel.listWorkspaces')) as { workspaces: Array<{ id: string; likelyAgents: boolean; hostId: string | null }> }
+  assert.deepEqual(host.callsOf('workspace.list'), [{ includeStatus: true }])
+  assert.equal(out.workspaces.length, 46)
+  assert.deepEqual(
+    out.workspaces.filter((w) => w.likelyAgents).map((w) => w.id),
+    ['w0', 'w1']
+  )
+  assert.equal(out.workspaces[0].hostId, 'local')
+  assert.equal(JSON.stringify(out).includes('D:\\\\work'), false)
+  await worker.deactivate()
+})
+
+test('list workspaces falls back when this Orca does not know includeStatus, and then reads every workspace', async () => {
+  const host = mockHost({
+    capabilities: CAPS,
+    results: {
+      'workspace.list': (params: { includeStatus?: boolean }) => {
+        if (params && params.includeStatus) throw hostError('invalid_params', 'unknown field includeStatus')
+        return { workspaces: [row('w1', 'Jackie', null)], truncated: false }
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  const out = (await worker.request('pixel.listWorkspaces')) as { workspaces: Array<{ likelyAgents: boolean }> }
+  assert.deepEqual(out.workspaces.map((w) => w.likelyAgents), [true])
+  await worker.deactivate()
+})

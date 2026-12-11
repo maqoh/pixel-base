@@ -312,6 +312,8 @@ function drawWallDecor(ctx: CanvasRenderingContext2D): void {
   windowY(ctx, 11.5, 12.9)
   whiteboard(ctx, 13.4, 17.8)
   windowY(ctx, 18.2, 19.6)
+  windowY(ctx, 21.4, 23.2)
+  windowY(ctx, 24.0, 25.8)
   windowX(ctx, 3.9, 6.1)
   posterX(ctx, 6.6, 7.6, '#6fb9e6')
   fillWallX(ctx, 0, 8.4, 13.8, 31, 38, '#2a2f3b') // cable duct above the racks
@@ -405,6 +407,12 @@ function buildProps(c: Collector): void {
   addPartition(c, 'x', 11, 0, 8, DOORS.gx11)
   addPartition(c, 'x', 6, 8, GRID_H, DOORS.gx6)
   addPartition(c, 'x', 16, 8, GRID_H, DOORS.gx16)
+  addPartition(c, 'x', 20, 0, GRID_H, DOORS.gx20)
+
+  // The remote room: a rack and plants (its desks come from DESKS above).
+  rack(c, 26.1, 0.6)
+  plant(c, 20.5, 0.5)
+  plant(c, 26.4, 13.1)
 }
 
 function drawFloor(ctx: CanvasRenderingContext2D): void {

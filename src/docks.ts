@@ -19,6 +19,8 @@ export interface AgentRow {
   selectable: boolean
   /** Reported by Orca but the office has no free desk for it. */
   deskless: boolean
+  /** The paired Orca server it runs on, when it is not this computer. */
+  host?: string | null
 }
 
 export interface WorkspaceRow {
@@ -122,7 +124,7 @@ export class Docks {
   renderAgents(rows: AgentRow[], selectedId: string | null, workspaces: WorkspaceRow[] | null, live: boolean): void {
     const noDesk = rows.filter((r) => r.deskless).length
     this.count.agents.textContent = rows.length === 0 ? '0' : noDesk ? `${rows.length} · ${noDesk} no desk` : String(rows.length)
-    const key = JSON.stringify([rows.map((r) => [r.id, r.name, r.kind, r.status, r.task, r.lookId, r.selectable, r.deskless]), selectedId, workspaces, live])
+    const key = JSON.stringify([rows.map((r) => [r.id, r.name, r.kind, r.status, r.task, r.lookId, r.selectable, r.deskless, r.host ?? '']), selectedId, workspaces, live])
     if (key === this.keys.agents) return
     this.keys.agents = key
 
@@ -145,6 +147,7 @@ export class Docks {
       const top = html(info, 'span', 'top')
       html(top, 'b', 'nm', r.name)
       if (r.kind) html(top, 'span', 'badge', kindLabel(r.kind))
+      if (r.host) html(top, 'span', 'badge host', `@${r.host}`).title = `Runs on ${r.host}`
       const st = html(info, 'span', 'st', r.statusLabel)
       st.style.setProperty('--dot', STATUS_COLOR[r.status])
       if (r.task) html(info, 'span', 'tk', r.task).title = r.task

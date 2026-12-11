@@ -8,8 +8,9 @@
 
 ## What you get
 
-- **An isometric office** with five rooms (Dev Room, Meeting, Server, Lounge, Pantry), zoom, pan and fit-to-view.
+- **An isometric office** with six rooms (Dev Room, Meeting, Server, Lounge, Pantry and a Remote room named after your paired server), zoom, pan and fit-to-view.
 - **Your real agents.** Every agent Orca reports, from every workspace (bot homes such as a bot's folder included), is a character named after its workspace.
+- **Agents on your other computers.** Agents on a paired Orca server (another computer running Orca, added with `orca environment add`) join the same office with an `@server` tag.
 - **Status you can read at a glance** (see the table below).
 - **Three foldable docks** around the office: **Agents** (every agent with its kind, state and task, plus your workspaces; click one to show it), **Usage** (your plan limits — percent used and time to reset for the 5-hour and weekly windows, as Orca's own Usage panel shows them — and tokens used today and over the last 7 days per agent kind) and **Activity** (the state changes Orca reported). In a narrow sidebar they start folded to a one-line header that still shows a count.
 - **A profile card** when you click a character: Orca's own state and how long it has lasted, the task, a choice of 14 looks (suit, hoodie, lab coat, sweater, safety vest; the look is only a costume, it says nothing about the agent), and two buttons: **Focus terminal** and **Open workspace**.
@@ -64,7 +65,15 @@ The plugin also listens to two things Orca offers a worker without a capability 
 
 The worker ([`src/worker.ts`](src/worker.ts)) contains six handlers: list workspaces, what each agent's last run did, read plan limits, add up token usage, focus a terminal and open a workspace. It never types into a terminal, never starts, stops or resumes an agent, and never changes a workspace. `workspace:write` allows more than that (for example renaming a workspace) but this plugin does not use it. Nothing is sent anywhere: the panel has no network access and the worker makes no requests. The code is short on purpose so you can read all of it.
 
-**One thing that is not a listed permission:** to read your plan limits the worker runs Orca's own command-line tool, `orca account list --json`, the same command you could type in a terminal. This works because a worker is a normal program on your computer, so it needs no capability and Orca's approval text does not list it. It is the only command Pixel Base runs (fixed arguments, no shell, 8 s timeout). Its answer also lists your agent accounts' emails; the worker throws all of that away and sends the panel only percentages, reset times and the plan name. Pixel Base does not read your Claude or Codex login and makes no request to any provider.
+**One thing that is not a listed permission:** the worker runs Orca's own command-line tool, the same commands you could type in a terminal. This works because a worker is a normal program on your computer, so it needs no capability and Orca's approval text does not list it. Pixel Base runs exactly three commands, with fixed arguments, no shell and a timeout:
+
+| Command | Why | What reaches the panel |
+| --- | --- | --- |
+| `orca account list --json` | Plan limits | Percentages, reset times and the plan name. The account emails in the answer are thrown away. |
+| `orca environment list --json` | Find your paired Orca servers | Each server's name. Endpoints, device tokens and keys are thrown away. |
+| `orca agent list --environment <id> --json` | Agents on a paired server | Agent kind, state, title, workspace name and when it last changed. The agent's last message, paths and session ids are thrown away. |
+
+The server's answer travels over Orca's own pairing connection; Pixel Base opens no socket and makes no request of its own. It does not read your Claude or Codex login and makes no request to any provider.
 
 ## What the characters show
 
@@ -110,6 +119,19 @@ What it counts, and what it does not:
 - **DEMO** shows six simulated agents. It is on automatically when the panel is opened outside Orca, and off inside Orca.
 - The status line (bottom left) says what is happening: `Live · 2 workspaces · 3 agents`, or what went wrong, for example `Can't read agents · capability_denied`.
 
+## Agents on your other computers
+
+If you work with a paired Orca server (for example a Mac mini that runs your agents, added with `orca environment add`), your Orca does not list that server's workspaces, so its plugin API cannot see those agents. Pixel Base asks the server through Orca's command-line tool instead (`orca agent list --environment <server>`), every 15 s or so while the panel is open (sooner when an agent changes state), and puts its agents in the same office:
+
+- They work in the remote room on the right, which takes the server's name (`MACMINI`; `REMOTE` with none or several). When it has free desks and the dev room is full, this computer's agents sit there too, and leave again when a server's agent needs the desk.
+- Each one has an `@server` tag in the Agents dock and says `on <server>` on its profile card. The status line counts them per server: `Live · 46 workspaces · 9 agents · MacMini 3`.
+- A finished agent on a server is shown for 12 hours after it last changed, then left out.
+- **Focus terminal** and **Open workspace** are turned off for them: Orca would switch the server's own window, not this one.
+- When a server does not answer, the status line says `MacMini not answering` and keeps its agents for a minute, then `MacMini offline`. Pixel Base asks again after 15 s, 30 s, 60 s, then every 2 minutes.
+- The message above a character's head (files changed, tests) needs Orca's tool hook on the computer the agent runs on, so agents on a server show their state but no card.
+- Only the state and the time of the last change are known for them: the time a state began is when Pixel Base first saw it.
+- If a future Orca lists a server's workspaces itself, Pixel Base reads those agents the normal way and stops asking the server.
+
 ## Usage: plan limits and tokens
 
 The Usage dock has two separate parts. Do not mix them up: they measure different things.
@@ -122,8 +144,8 @@ If the dock says it needs `history:read`, approve the permission in Orca and rel
 
 ## Limits
 
-- The office has **6 desks**. When more agents are active, the ones that are busy take desks from the ones that have been idle longest; extra agents are counted in the status line (`N without a desk`).
-- Up to 20 workspaces are read.
+- The office has **14 desks**: 6 in the dev room for this computer's agents and 8 in the remote room for agents on paired servers. When more agents are active, the ones that are busy take desks from the ones that have been idle longest, in their own room first; extra agents are counted in the status line (`N without a desk`) and listed in the Agents dock.
+- Up to 300 workspaces are listed. Each refresh reads the agents of the workspaces Orca says have a terminal open, the one you are in and any an agent event named. If Orca says the panel asks too often (`rate_limited`), Pixel Base waits as long as Orca asks and keeps showing the agents it already knows.
 - Focus terminal needs Orca to report a terminal for the agent; otherwise the button is disabled.
 - Resume session and Stop are not offered in this version. Resuming needs an extra capability (`agent:launch`) and the agents shown here are live ones; stopping would need Orca to expose a safe way to do it.
 - Agents are read through Orca's plugin API, so only agents Orca itself tracks appear.
