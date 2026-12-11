@@ -71,6 +71,31 @@ export interface WorkspaceInfo {
   name: string
   kind: string
   branch: string | null
+  hostId?: string | null
+  /** False when Orca says the workspace has no terminal, so no agent can run there. */
+  likelyAgents?: boolean
+}
+
+/** An agent on a paired Orca server (another computer), as the plugin worker reports it. */
+export interface RemoteAgentInfo {
+  key: string
+  host: string
+  kind: string
+  chat: boolean
+  state: OrcaState
+  title: string
+  workspaceName: string
+  updatedAt: number
+}
+
+/** A paired Orca server and whether it answered. */
+export interface RemoteHostInfo {
+  id: string
+  name: string
+  ok: boolean
+  stale: boolean
+  truncated: boolean
+  agents: number
 }
 
 /** The focused workspace as Orca last reported it. */
@@ -87,6 +112,8 @@ export interface AgentView {
   /** The workspace the agent belongs to, when known. */
   workspaceId: string | null
   workspaceName: string
+  /** The paired Orca server the agent runs on; null for this computer. */
+  host: string | null
   name: string
   kind: string
   title: string
@@ -129,6 +156,7 @@ interface Rec {
   terminalId: string | null
   workspaceId: string | null
   workspaceName: string
+  host: string | null
   order: number
   kind: string
   title: string
@@ -139,6 +167,23 @@ interface Rec {
 }
 
 const POLL_MS = 15000 // safety net; events normally trigger refreshes much sooner
+const READ_PARALLEL = 4 // agents.list calls at a time (Orca rate-limits a panel's calls)
+
+interface Found {
+  raw: RawAgent
+  ws: WorkspaceInfo | null
+  /** Set for an agent on a paired server: it never borrows the focused workspace. */
+  remote?: { host: string; workspaceName: string }
+}
+
+/** Runs `fn` over `items`, at most `limit` at a time. */
+async function eachLimited<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0
+  const lane = async (): Promise<void> => {
+    while (next < items.length) await fn(items[next++])
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane))
+}
 
 export class AgentFeed {
   /** Called whenever the agent list, a state or the workspace label changed. */
@@ -153,6 +198,8 @@ export class AgentFeed {
   /** False when Orca refused the event subscription: we then poll every few seconds instead. */
   eventsOk = true
   live = false
+  /** Paired Orca servers and whether they answered (empty when there are none). */
+  hosts: RemoteHostInfo[] = []
 
   private readonly recs = new Map<string, Rec>()
   private readonly outcomes = new Map<string, string>()
@@ -162,11 +209,19 @@ export class AgentFeed {
   private busy = false
   private again = false
   private counter = 0
+  /** Orca asked us to slow down (`rate_limited`): no reads before this time. */
+  private pauseUntil = 0
+  /** Workspaces an event named since the last refresh: always read, even if they looked idle. */
+  private readonly hinted = new Set<string>()
 
-  constructor(
-    private readonly orca: HostLike,
-    private readonly deskCount: number
-  ) {}
+  private readonly orca: HostLike
+  /** One entry per desk: true for a desk in the remote room (home of agents on paired servers). */
+  private readonly deskRemote: boolean[]
+
+  constructor(orca: HostLike, deskRemote: boolean[] | number) {
+    this.orca = orca
+    this.deskRemote = typeof deskRemote === 'number' ? Array.from({ length: deskRemote }, () => false) : deskRemote
+  }
 
   /** Subscribes and loads the first list. Resolves false when this Orca cannot list agents. */
   async start(): Promise<boolean> {
@@ -176,8 +231,9 @@ export class AgentFeed {
     }
     this.live = true
     try {
-      const sub = this.orca.on('agent.status.changed', ((e: { terminalId?: string; mainAgent?: { outcome?: string } }) => {
+      const sub = this.orca.on('agent.status.changed', ((e: { terminalId?: string; workspaceListId?: string; mainAgent?: { outcome?: string } }) => {
         if (e.terminalId && e.mainAgent?.outcome) this.outcomes.set(e.terminalId, e.mainAgent.outcome)
+        if (e.workspaceListId) this.hinted.add(e.workspaceListId)
         this.scheduleRefresh()
       }) as never)
       if (sub) this.disposers.push(() => sub.dispose())
@@ -207,9 +263,9 @@ export class AgentFeed {
     this.recs.clear()
   }
 
-  scheduleRefresh(): void {
+  scheduleRefresh(delayMs = 150): void {
     clearTimeout(this.timer)
-    this.timer = setTimeout(() => void this.refresh(), 150)
+    this.timer = setTimeout(() => void this.refresh(), delayMs)
   }
 
   /** Workspaces known to Orca (via the worker); null when the worker cannot be reached. */
@@ -225,32 +281,75 @@ export class AgentFeed {
     }
   }
 
+  private async loadRemote(): Promise<{ hosts: RemoteHostInfo[]; agents: RemoteAgentInfo[] } | null> {
+    if (!this.orca.plugin?.request) return null
+    try {
+      const out = (await this.orca.plugin.request('pixel.remoteAgents', {}, { timeoutMs: 12000 })) as { hosts?: RemoteHostInfo[]; agents?: RemoteAgentInfo[] }
+      return { hosts: Array.isArray(out?.hosts) ? out.hosts : [], agents: Array.isArray(out?.agents) ? out.agents : [] }
+    } catch {
+      return null // an older worker or a worker error: keep what we had
+    }
+  }
+
   async refresh(): Promise<void> {
     if (this.busy) {
       this.again = true
       return
     }
+    const wait = this.pauseUntil - Date.now()
+    if (wait > 0) {
+      clearTimeout(this.timer)
+      this.timer = setTimeout(() => void this.refresh(), wait)
+      return
+    }
     this.busy = true
     try {
+      const remotePromise = this.loadRemote()
       this.workspaces = await this.loadWorkspaces()
-      const found: Array<{ raw: RawAgent; ws: WorkspaceInfo | null }> = []
+      const found: Found[] = []
       let successes = 0
+      let failures = 0
       let lastError: unknown = null
       const read = async (ws: WorkspaceInfo | null): Promise<void> => {
+        if (this.pauseUntil > Date.now()) {
+          failures++
+          return
+        }
         try {
           const res = (await this.orca.host.call('agents.list', ws ? { workspaceId: ws.id } : {})) as { agents?: RawAgent[] }
           successes++
           for (const raw of res.agents ?? []) found.push({ raw, ws })
         } catch (error) {
+          failures++
           lastError = error // one workspace failing must not hide the others
+          const e = error as { code?: string; retryAfterMs?: number }
+          if (e?.code === 'rate_limited') this.pauseUntil = Date.now() + Math.max(500, Math.min(30000, e.retryAfterMs ?? 2000))
         }
       }
-      // Every workspace (bots included), plus the focused one as a safety net; duplicates merge by key.
+      // Every workspace where Orca says a terminal is open (bots included), every one an event
+      // named, plus the focused one as a safety net.
       const focused = this.workspaces?.find((w) => w.name === this.context?.displayName) ?? null
-      await Promise.all([...(this.workspaces ?? []).slice(0, 20).map((w) => read(w)), read(null)])
-      if (successes === 0) throw lastError ?? new Error('could not read agents')
+      const hinted = new Set(this.hinted)
+      this.hinted.clear()
+      const targets = (this.workspaces ?? []).filter((w) => w.likelyAgents !== false || hinted.has(w.id) || w === focused)
+      await Promise.all([read(null), eachLimited(targets, READ_PARALLEL, read)])
+      if (this.pauseUntil > Date.now()) {
+        // Look again once Orca allows it; hinted workspaces that were not read stay hinted.
+        for (const id of hinted) this.hinted.add(id)
+        this.scheduleRefresh(this.pauseUntil - Date.now())
+      }
+      if (successes === 0 && this.recs.size === 0) throw lastError ?? new Error('could not read agents')
+      // A slow or sleeping server must not hold up this computer's agents: use the last list and look again when it answers.
+      const remote = await Promise.race([remotePromise, new Promise<undefined>((r) => setTimeout(() => r(undefined), 1500))])
+      if (remote === undefined) void remotePromise.then((late) => late && this.scheduleRefresh())
+      if (remote) {
+        this.hosts = remote.hosts
+        this.remoteFound = remote.agents.map((r) => this.fromRemote(r))
+      }
+      found.push(...this.remoteFound)
       this.error = null
-      this.reconcile(found, focused)
+      // After a partial read, keep agents that were not seen rather than make them vanish.
+      this.reconcile(found, focused, failures > 0)
     } catch (error) {
       this.error = describe(error)
     } finally {
@@ -263,12 +362,30 @@ export class AgentFeed {
     }
   }
 
-  private reconcile(list: Array<{ raw: RawAgent; ws: WorkspaceInfo | null }>, focused: WorkspaceInfo | null): void {
+  /** The last remote agents (kept when one request fails; the worker itself drops a server that stays away). */
+  private remoteFound: Found[] = []
+
+  /**
+   * A remote agent as a list entry. Orca's CLI gives no start time for a state, only when the agent
+   * last changed: a state's start is when Pixel Base first saw it (or that last change, at first sight).
+   */
+  private fromRemote(r: RemoteAgentInfo): Found {
+    const prev = this.recs.get(r.key)
+    const now = Date.now()
+    const since = prev ? (prev.raw === r.state ? prev.since : now) : Math.min(r.updatedAt || now, now)
+    return {
+      raw: { terminalId: null, title: r.title, agent: r.kind, state: r.state, stateStartedAt: since, sessionId: r.key, task: null },
+      ws: null,
+      remote: { host: r.host, workspaceName: r.workspaceName }
+    }
+  }
+
+  private reconcile(list: Found[], focused: WorkspaceInfo | null, partial = false): void {
     const seen = new Set<string>()
     // Workspace-specific reads come first so a duplicate from the unscoped (focused) read never wins.
     const ordered = [...list].sort((a, b) => Number(!!b.ws) - Number(!!a.ws))
-    for (const { raw: a, ws: known } of ordered) {
-      const ws = known ?? focused
+    for (const { raw: a, ws: known, remote } of ordered) {
+      const ws = remote ? null : (known ?? focused)
       const key = a.terminalId ?? a.sessionId ?? `${ws?.id ?? ''}:${a.agent ?? 'agent'}:${a.title ?? ''}`
       if (seen.has(key)) continue
       seen.add(key)
@@ -281,6 +398,7 @@ export class AgentFeed {
           terminalId: null,
           workspaceId: null,
           workspaceName: '',
+          host: null,
           order: this.counter++,
           kind: '',
           title: '',
@@ -293,7 +411,8 @@ export class AgentFeed {
       }
       const changed = !created && rec.raw !== a.state
       rec.workspaceId = ws?.id ?? null
-      rec.workspaceName = ws?.name ?? ''
+      rec.workspaceName = remote ? remote.workspaceName : (ws?.name ?? '')
+      rec.host = remote ? remote.host : null
       rec.terminalId = a.terminalId
       rec.kind = a.agent ?? 'agent'
       rec.title = a.title ?? ''
@@ -307,40 +426,56 @@ export class AgentFeed {
       }
       if (a.state !== 'done') this.outcomes.delete(key)
     }
-    for (const key of [...this.recs.keys()]) {
-      if (!seen.has(key)) this.recs.delete(key)
+    for (const [key, rec] of [...this.recs]) {
+      if (seen.has(key)) continue
+      // A remote agent's list is complete whenever it arrives; a local one may just not have been read.
+      if (partial && rec.host === null) continue
+      this.recs.delete(key)
     }
     this.assignDesks()
   }
 
   /**
-   * Stable desks: an agent keeps its desk while it exists and the lowest free desk goes to newcomers.
-   * When the office is full, an agent that is busy (working / waiting / blocked) takes the desk of
-   * the agent that has been idle the longest, so the people doing something are always visible.
+   * Stable desks: an agent keeps its desk while it exists. A newcomer takes the lowest free desk in
+   * its home room (the dev room for this computer, the remote room for a paired server), else any
+   * free desk. When the office is full, an agent that is busy (working / waiting / blocked) takes
+   * the desk of the agent that has been idle the longest, home room first, so the people doing
+   * something are always visible. A busy agent at home also moves a guest out of its home room.
    */
   private assignDesks(): void {
-    const used = new Set<number>()
-    for (const r of this.recs.values()) if (r.deskIndex >= 0) used.add(r.deskIndex)
+    const owner = new Map<number, Rec>()
+    for (const r of this.recs.values()) if (r.deskIndex >= 0) owner.set(r.deskIndex, r)
     const busy = (r: Rec): boolean => r.raw !== 'done'
+    const home = (r: Rec, desk: number): boolean => this.deskRemote[desk] === (r.host !== null)
     const waiting = [...this.recs.values()].filter((r) => r.deskIndex < 0).sort((a, b) => Number(busy(b)) - Number(busy(a)) || a.order - b.order)
+    const desks = this.deskRemote.map((_, i) => i)
+    // First every newcomer that finds a free desk in its home room, so no one is a guest needlessly.
     for (const r of waiting) {
-      let desk = -1
-      for (let i = 0; i < this.deskCount; i++) {
-        if (!used.has(i)) {
-          desk = i
-          break
-        }
-      }
-      if (desk < 0 && busy(r)) {
-        const victim = [...this.recs.values()].filter((o) => o.deskIndex >= 0 && !busy(o)).sort((a, b) => a.since - b.since)[0]
-        if (victim) {
-          desk = victim.deskIndex
-          victim.deskIndex = -1
-        }
-      }
+      const desk = desks.find((i) => !owner.has(i) && home(r, i)) ?? -1
       if (desk >= 0) {
         r.deskIndex = desk
-        used.add(desk)
+        owner.set(desk, r)
+      }
+    }
+    for (const r of waiting) {
+      if (r.deskIndex >= 0) continue
+      const free = desks.filter((i) => !owner.has(i))
+      let desk = -1
+      if (busy(r)) {
+        // An idle agent at a desk in this agent's home room (a guest first), else any idle agent.
+        const idle = [...owner.values()].filter((o) => !busy(o))
+        const order = (o: Rec): number => (home(r, o.deskIndex) ? (home(o, o.deskIndex) ? 1 : 0) : 2)
+        const victim = idle.sort((a, b) => order(a) - order(b) || a.since - b.since)[0]
+        if (victim && (order(victim) === 0 || free.length === 0)) {
+          desk = victim.deskIndex
+          victim.deskIndex = -1
+          owner.delete(desk)
+        }
+      }
+      if (desk < 0) desk = free.find((i) => !owner.has(i)) ?? -1
+      if (desk >= 0) {
+        r.deskIndex = desk
+        owner.set(desk, r)
       }
     }
   }
@@ -371,6 +506,7 @@ export class AgentFeed {
         terminalId: r.terminalId,
         workspaceId: r.workspaceId,
         workspaceName: r.workspaceName,
+        host: r.host,
         name,
         kind: r.kind,
         title: r.title,

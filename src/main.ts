@@ -12,7 +12,7 @@ import type { RunInfo } from './notes'
 import { DEMO_USAGE, demoLimits, loadLimits, loadUsage } from './usage'
 import type { LimitsData, LimitsState, UsageData, UsageState } from './usage'
 import { NavGrid } from './nav'
-import { DESKS, HANGOUTS, roomAt } from './rooms'
+import { DESKS, DESK_IS_REMOTE, HANGOUTS, nameRemoteRoom, roomAt } from './rooms'
 import { buildOffice } from './scene'
 import { Sim } from './sim'
 import { Viewport } from './viewport'
@@ -291,7 +291,9 @@ function refreshCard(): void {
     cDesk.textContent = ch.desk.id.toUpperCase()
     cLook.textContent = LOOKS[ch.lookId].name
     // Facts reported by Orca itself (live mode only).
-    cKind.textContent = d ? `${d.kind || 'agent'} · Orca: ${d.orcaState} for ${formatAge(ageSec)}` : 'Simulated agent'
+    cKind.textContent = d
+      ? `${d.kind || 'agent'}${d.host ? ` · on ${d.host}` : ''} · Orca: ${d.orcaState} for ${formatAge(ageSec)}`
+      : 'Simulated agent'
     cTask.textContent = d?.task ? `Task: ${d.task}` : d?.title ? d.title : ''
     cTask.hidden = !cTask.textContent
     refreshActions()
@@ -370,6 +372,7 @@ cFocus.addEventListener('click', () => {
 function targetWorkspace(): { workspaceId: string; name: string; branch: string } | null {
   const ch = world.selectedId ? sim.chars.get(world.selectedId) : undefined
   const d = ch?.info.details
+  if (d?.host) return null // on another computer: never fall back to this one's focused workspace
   if (d?.workspaceId) return { workspaceId: d.workspaceId, name: d.workspaceName, branch: '' }
   const ctx = feed?.context
   if (ctx && (ctx.workspaceId || ctx.displayName)) return { workspaceId: ctx.workspaceId ?? '', name: ctx.displayName, branch: ctx.branch }
@@ -391,12 +394,21 @@ function refreshActions(): void {
   const live = !!ch?.info.details && !demoOn && !!host
   cActions.hidden = !live
   if (!live) return
+  const remoteHost = ch?.info.details?.host
   const hasTerminal = !!ch?.info.details?.terminalId
   cFocus.disabled = !hasTerminal
-  cFocus.title = hasTerminal ? 'Show this agent’s terminal in Orca' : 'Orca did not report a terminal for this agent'
+  cFocus.title = remoteHost
+    ? `Runs on ${remoteHost}: switch to it there`
+    : hasTerminal
+      ? 'Show this agent’s terminal in Orca'
+      : 'Orca did not report a terminal for this agent'
   const canOpen = targetWorkspace() !== null
   cOpen.disabled = !canOpen
-  cOpen.title = canOpen ? 'Show this agent’s workspace in Orca' : 'Orca has not reported the workspace yet'
+  cOpen.title = remoteHost
+    ? `Runs on ${remoteHost}: switch to it there`
+    : canOpen
+      ? 'Show this agent’s workspace in Orca'
+      : 'Orca has not reported the workspace yet'
 }
 
 function changeLook(delta: number): void {
@@ -548,7 +560,8 @@ function refreshDocks(force = false): void {
         task: v.task || (v.title.toLowerCase() === v.kind.toLowerCase() ? '' : v.title),
         lookId: sim.chars.get(v.key)?.lookId ?? 0,
         selectable: sim.chars.has(v.key),
-        deskless: v.deskIndex < 0
+        deskless: v.deskIndex < 0,
+        host: v.host
       }))
   const workspaces: WorkspaceRow[] | null = live
     ? (feed?.workspaces ?? []).map((w) => ({ id: w.id, name: w.name, branch: w.branch, agents: views.filter((v) => v.workspaceId === w.id).length }))
@@ -666,6 +679,7 @@ function placeNotes(): void {
 /** Mirror the feed into the simulation: add/update agents that have a desk, drop the rest. */
 function syncLive(): void {
   if (!feed) return
+  nameRemoteRoom(feed.hosts.map((h) => h.name))
   const now = Date.now() + clockOffset
   const seen = new Set<string>()
   for (const v of feed.views(now)) {
@@ -680,6 +694,7 @@ function syncLive(): void {
         terminalId: v.terminalId,
         workspaceId: v.workspaceId,
         workspaceName: v.workspaceName,
+        host: v.host,
         kind: v.kind,
         title: v.title,
         task: v.task,
@@ -728,8 +743,17 @@ function updateStatus(): void {
       color = '#ff6b6b'
     } else {
       text = n === 0 ? `Live${ws} · no agents running` : `Live${ws} · ${n} agent${n === 1 ? '' : 's'}${extra}`
+      // Paired servers: "· MacMini 3", or say plainly that one is not answering.
+      let away = false
+      for (const h of feed.hosts) {
+        if (h.ok) text += ` · ${h.name} ${h.agents}${h.truncated ? '+' : ''}`
+        else {
+          text += h.stale ? ` · ${h.name} not answering` : ` · ${h.name} offline`
+          away = true
+        }
+      }
       if (!feed.eventsOk) text += ' · polling'
-      color = feed.eventsOk ? '#6df08a' : '#ffd23f'
+      color = feed.eventsOk && !away ? '#6df08a' : '#ffd23f'
     }
   }
   statusText.textContent = text
@@ -740,7 +764,7 @@ function updateStatus(): void {
 async function startLive(h: HostLike): Promise<void> {
   host = h
   feed?.stop()
-  const f = new AgentFeed(h, DESKS.length)
+  const f = new AgentFeed(h, DESK_IS_REMOTE)
   feed = f
   f.onChange = () => {
     if (demoOn) return updateStatus()

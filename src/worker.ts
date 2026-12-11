@@ -6,11 +6,15 @@
 //
 // Safety rules (from the Pixel Base plan):
 //  - Every action goes through Orca's host API; nothing clicks, types or sends terminal input.
-//  - Only the two view-only actions below plus four read-only lists (workspaces, token usage, plan
-//    limits, what each agent's last run did) exist. Nothing here starts, stops or writes to an agent.
+//  - Only the two view-only actions below plus five read-only lists (workspaces, token usage, plan
+//    limits, what each agent's last run did, agents on paired servers) exist. Nothing here starts, stops or writes to an agent.
 //  - Plan limits come from Orca's own command-line tool (`orca account list --json`): no network
 //    request, no credentials read by this plugin. Its output also lists account emails, which are
 //    dropped here: only percentages, reset times and the plan name leave this file.
+//  - Agents on paired Orca servers (another computer running Orca) come from the same tool:
+//    `orca environment list --json` and `orca agent list --environment <id> --json`. Orca carries
+//    those over its own pairing connection; this file opens no socket. Only kind, state, title,
+//    workspace name and time leave this file: never an agent's last message, paths or endpoints.
 //  - Inputs are validated; failures are thrown with a host error code so the panel can explain them.
 
 import { execFile } from 'node:child_process'
@@ -88,12 +92,12 @@ function cliEnv(): Record<string, string | undefined> {
 
 /** Runs Orca's CLI (replaceable in tests). Fixed arguments, no shell, a timeout, a size cap. */
 export const cli = {
-  async run(args: string[]): Promise<string> {
+  async run(args: string[], timeoutMs = 8000): Promise<string> {
     let lastError: unknown = null
     for (const bin of orcaCliCandidates()) {
       try {
         return await new Promise<string>((resolve, reject) => {
-          execFile(bin, args, { timeout: 8000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, env: cliEnv() }, (error, stdout) => {
+          execFile(bin, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true, env: cliEnv() }, (error, stdout) => {
             if (!error) return resolve(String(stdout))
             // With --json the CLI explains a failure on stdout as {error:{code,message}}; keep that for the log.
             ;(error as CodedError & { detail?: string }).detail = String(stdout ?? '').slice(0, 4000)
@@ -335,6 +339,199 @@ export class RunTracker {
   }
 }
 
+// --- agents on paired Orca servers ------------------------------------------------------------------
+//
+// A paired server is another computer running Orca (`orca environment add`). Its agents are not in
+// this Orca's host API, but Orca's CLI reaches them with `--environment <id>`.
+
+export interface RemoteEnv {
+  id: string
+  name: string
+}
+
+export type RemoteState = 'working' | 'blocked' | 'waiting' | 'done'
+
+export interface RemoteAgent {
+  key: string
+  host: string
+  kind: string
+  chat: boolean
+  state: RemoteState
+  title: string
+  workspaceName: string
+  updatedAt: number
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const STATES = new Set<string>(['working', 'blocked', 'waiting', 'done'])
+/** A finished agent on another computer is left out once it has been quiet this long. */
+export const STALE_DONE_MS = 12 * 3600 * 1000
+const REMOTE_MAX = 60
+
+function clip(v: unknown, max: number): string {
+  return typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, max) : ''
+}
+
+/** The saved paired servers: id and name only (never endpoints, tokens or device ids). */
+export function environmentsFrom(parsed: unknown): RemoteEnv[] {
+  const r = asRecord(asRecord(parsed).result)
+  const list = Array.isArray(r.environments) ? r.environments : []
+  const out: RemoteEnv[] = []
+  for (const e of list) {
+    const o = asRecord(e)
+    if (typeof o.id !== 'string' || !UUID.test(o.id)) continue
+    out.push({ id: o.id, name: clip(o.name, 24) || 'Server' })
+  }
+  return out.slice(0, 8)
+}
+
+/**
+ * The agents one paired server reports, reduced to what the office shows. The CLI's rows also carry
+ * the agent's whole last message, worktree paths and session ids: none of that is kept.
+ */
+export function remoteAgentsFrom(parsed: unknown, env: RemoteEnv, now: number): { agents: RemoteAgent[]; truncated: boolean } {
+  const r = asRecord(asRecord(parsed).result)
+  if (!Array.isArray(r.agents)) throw Object.assign(new Error('unreadable agent list'), { code: 'unreadable' })
+  const agents: RemoteAgent[] = []
+  for (const a of r.agents) {
+    const o = asRecord(a)
+    const state = String(o.state ?? '')
+    if (!STATES.has(state)) continue
+    const updatedAt = typeof o.updatedAt === 'number' && Number.isFinite(o.updatedAt) ? o.updatedAt : 0
+    if (state === 'done' && now - updatedAt > STALE_DONE_MS) continue
+    const id = typeof o.orcaSessionId === 'string' && o.orcaSessionId ? o.orcaSessionId : `${String(o.paneKey ?? '')}|${String(o.title ?? '')}`
+    agents.push({
+      key: `r:${env.id.slice(0, 8)}:${fnv(id)}`,
+      host: env.name,
+      kind: clip(o.agent, 16).toLowerCase() || 'agent',
+      chat: o.kind === 'chat',
+      state: state as RemoteState,
+      title: clip(o.title, 120),
+      workspaceName: clip(o.workspace, 60),
+      updatedAt
+    })
+  }
+  agents.sort((a, b) => Number(b.state !== 'done') - Number(a.state !== 'done') || b.updatedAt - a.updatedAt)
+  return { agents: agents.slice(0, REMOTE_MAX), truncated: r.truncated === true || agents.length > REMOTE_MAX }
+}
+
+export interface RemoteHostStatus {
+  id: string
+  name: string
+  ok: boolean
+  /** True while the server does not answer but its last list (under a minute old) is still shown. */
+  stale: boolean
+  truncated: boolean
+  agents: number
+}
+
+interface HostCache {
+  agents: RemoteAgent[]
+  truncated: boolean
+  okAt: number
+  readAt: number
+  failures: number
+  retryAt: number
+  pending: Promise<void> | null
+}
+
+const ENV_TTL = 5 * 60 * 1000
+const AGENTS_TTL = 8000
+const KEEP_AFTER_FAIL = 60 * 1000
+const REMOTE_TIMEOUT = 5000
+
+/** Reads every paired server's agents through the CLI: cached, one call per server at a time, backing off when a server is away. */
+export class RemotePoller {
+  private envs: RemoteEnv[] = []
+  private envsAt = 0
+  private envsPending: Promise<void> | null = null
+  private readonly hosts = new Map<string, HostCache>()
+
+  private readonly log: (message: string) => void
+
+  constructor(log: (message: string) => void) {
+    this.log = log
+  }
+
+  private async environments(now: number): Promise<RemoteEnv[]> {
+    if (now - this.envsAt > ENV_TTL) {
+      if (!this.envsPending) this.envsPending = (async () => {
+        try {
+          this.envs = environmentsFrom(JSON.parse(await cli.run(['environment', 'list', '--json'], REMOTE_TIMEOUT)))
+        } catch (error) {
+          this.log(`remote: environment list ${errorCode(error)}`)
+        }
+        this.envsAt = Date.now()
+        this.envsPending = null
+      })()
+      await this.envsPending
+    }
+    return this.envs
+  }
+
+  private async read(env: RemoteEnv, now: number): Promise<HostCache> {
+    let c = this.hosts.get(env.id)
+    if (!c) {
+      c = { agents: [], truncated: false, okAt: 0, readAt: 0, failures: 0, retryAt: 0, pending: null }
+      this.hosts.set(env.id, c)
+    }
+    const cache = c
+    const due = now - cache.readAt > AGENTS_TTL && now >= cache.retryAt
+    if (due && !cache.pending) {
+      cache.pending = (async () => {
+        try {
+          const raw = await cli.run(['agent', 'list', '--environment', env.id, '--json'], REMOTE_TIMEOUT)
+          const out = remoteAgentsFrom(JSON.parse(raw), env, Date.now())
+          cache.agents = out.agents
+          cache.truncated = out.truncated
+          cache.okAt = Date.now()
+          cache.failures = 0
+          cache.retryAt = 0
+        } catch (error) {
+          cache.failures++
+          // 15 s, 30 s, 60 s, then every 2 minutes while the server is away.
+          cache.retryAt = Date.now() + Math.min(120000, 15000 * 2 ** (cache.failures - 1))
+          if (cache.failures === 1 || cache.failures % 10 === 0) this.log(`remote: ${env.name} ${errorCode(error)}`)
+        }
+        cache.readAt = Date.now()
+        cache.pending = null
+      })()
+    }
+    if (cache.pending && cache.okAt === 0 && cache.failures === 0) await cache.pending // first read: wait for it
+    return cache
+  }
+
+  /** Every paired server except those this Orca already reaches itself (their agents come through `agents.list`). */
+  async snapshot(skipHostIds: Set<string>): Promise<{ hosts: RemoteHostStatus[]; agents: RemoteAgent[] }> {
+    const now = Date.now()
+    const envs = (await this.environments(now)).filter((e) => !skipHostIds.has(`runtime:${e.id}`))
+    const hosts: RemoteHostStatus[] = []
+    const agents: RemoteAgent[] = []
+    const caches = await Promise.all(envs.map((e) => this.read(e, now)))
+    envs.forEach((env, i) => {
+      const c = caches[i]
+      const ok = c.okAt > 0 && c.failures === 0
+      const stale = !ok && c.okAt > 0 && Date.now() - c.okAt < KEEP_AFTER_FAIL
+      const shown = ok || stale ? c.agents : []
+      hosts.push({ id: env.id, name: env.name, ok, stale, truncated: c.truncated, agents: shown.length })
+      agents.push(...shown)
+    })
+    return { hosts, agents }
+  }
+}
+
+function errorCode(error: unknown): string {
+  try {
+    const e = (JSON.parse((error as { detail?: string }).detail ?? '') as { error?: { code?: unknown } }).error
+    if (e && typeof e.code === 'string') return e.code.slice(0, 40)
+  } catch {
+    // not JSON
+  }
+  const code = (error as CodedError | null)?.code
+  if ((error as { killed?: boolean } | null)?.killed) return 'timeout'
+  return typeof code === 'string' ? code.slice(0, 40) : 'failed'
+}
+
 export default function activate(orca: WorkerApi): void {
   const tracker = new RunTracker()
 
@@ -396,13 +593,56 @@ export default function activate(orca: WorkerApi): void {
 
   // List the workspaces (including bot folders) so the panel can read each one's agents.
   // `workspace.list` is worker-only. Only what the panel needs is returned: no paths.
+  // With `includeStatus` (host API 1.7) Orca also says which workspaces have terminals, so the panel
+  // can skip the ones where no agent can be running.
+  type WsRow = {
+    id: string
+    name: string
+    kind: string
+    branch: string | null
+    project?: string | null
+    hostId?: string | null
+    status?: { state?: string; terminalCount?: number }
+  }
+  const listWorkspaces = async (): Promise<{ workspaces: WsRow[]; statusKnown: boolean }> => {
+    try {
+      const list = (await orca.host.call('workspace.list', { includeStatus: true })) as { workspaces: WsRow[]; statusTruncated?: boolean }
+      return { workspaces: list.workspaces, statusKnown: list.statusTruncated !== true }
+    } catch (error) {
+      if ((error as CodedError).code !== 'invalid_params') throw error
+      const list = (await orca.host.call('workspace.list', {})) as { workspaces: WsRow[] }
+      return { workspaces: list.workspaces, statusKnown: false }
+    }
+  }
+
   orca.panels.handle('pixel.listWorkspaces', async () => {
-    const list = (await orca.host.call('workspace.list', {})) as {
-      workspaces: Array<{ id: string; name: string; kind: string; branch: string | null; project?: string | null }>
-    }
+    const { workspaces, statusKnown } = await listWorkspaces()
     return {
-      workspaces: list.workspaces.slice(0, 40).map((w) => ({ id: w.id, name: w.name, kind: w.kind, branch: w.branch, project: w.project ?? null }))
+      workspaces: workspaces.slice(0, 300).map((w) => ({
+        id: w.id,
+        name: w.name,
+        kind: w.kind,
+        branch: w.branch,
+        project: w.project ?? null,
+        hostId: typeof w.hostId === 'string' ? w.hostId : null,
+        // False only when Orca says the workspace has no terminal at all; unknown means "look".
+        likelyAgents: !(statusKnown && w.status && w.status.state === 'inactive' && w.status.terminalCount === 0)
+      }))
     }
+  })
+
+  // Agents on paired Orca servers (other computers), read through Orca's CLI. Servers whose
+  // workspaces this Orca already lists are skipped: their agents come through `agents.list`.
+  const remote = new RemotePoller((m) => orca.log(m))
+  orca.panels.handle('pixel.remoteAgents', async () => {
+    let reached = new Set<string>()
+    try {
+      const { workspaces } = await listWorkspaces()
+      reached = new Set(workspaces.map((w) => w.hostId ?? '').filter((h) => h.startsWith('runtime:')))
+    } catch {
+      // without the list, ask every server
+    }
+    return { ...(await remote.snapshot(reached)), at: Date.now() }
   })
 
   // Tokens used, from Orca's Agent Session History (`agent.listSessions`, worker-only, needs
